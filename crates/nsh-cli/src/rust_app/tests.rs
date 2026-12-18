@@ -230,6 +230,8 @@ fn runner_profile_optimizes_for_size_what_nsh_does() {
 }
 
 use std::{
+    collections::BTreeSet,
+    ffi::OsString,
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -781,7 +783,7 @@ fn an_external_path_dependency_is_hashed_into_the_fingerprint() {
     let canon = |p: &Path| dunce::canonicalize(p).unwrap();
 
     let once = super::BuiltOnce::of_in(&ws, "host", &cmd, None).unwrap();
-    once.record(&binary);
+    once.record(&binary, &BTreeSet::new());
     // Unchanged: a hit, external crate and all.
     let again = super::BuiltOnce::of_in(&ws, "host", &cmd, None).unwrap();
     assert_eq!(again.fingerprint, once.fingerprint);
@@ -811,6 +813,208 @@ fn an_external_path_dependency_is_hashed_into_the_fingerprint() {
     let mut budget = 1u64;
     assert!(super::hash_dir_limited(&mut sha2::Sha256::new(), &ext, &mut budget).is_err());
     std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// A string that is not Unicode, another for each `n`.
+fn not_unicode(n: u8) -> OsString {
+    #[cfg(unix)]
+    return std::os::unix::ffi::OsStringExt::from_vec(vec![0xfe + n]);
+    #[cfg(windows)]
+    return std::os::windows::ffi::OsStringExt::from_wide(&[0xd800 + u16::from(n)]);
+}
+
+/// The variables a build's build scripts read are part of its record: the
+/// shortcut hits while each has the value the build saw, and misses when one
+/// changes, is set or is unset.
+#[test]
+fn a_built_record_holds_while_the_build_scripts_variables_do() {
+    let base = std::env::temp_dir().join(format!("nsh-built-env-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let host = base.join("host");
+    fs::create_dir_all(&host).unwrap();
+    fs::write(
+        base.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"host\"]\n",
+    )
+    .unwrap();
+    fs::write(base.join("Cargo.lock"), "").unwrap();
+    fs::write(host.join("Cargo.toml"), "[package]\nname = \"host\"\n").unwrap();
+    let binary = base.join("host-binary");
+    fs::write(&binary, b"host binary").unwrap();
+    let mut cmd = Command::new("cargo");
+    cmd.env("SET", "by the command").env_remove("REMOVED");
+    let once = BuiltOnce::of_in(&base, "host", &cmd, None).unwrap();
+    let env = |scale: Option<&'static str>, other: &'static str| {
+        move |name: &str| match name {
+            "SCALE" => scale.map(Into::into),
+            "OTHER" => Some(other.into()),
+            _ => None,
+        }
+    };
+    let names = BTreeSet::from(["SCALE".to_owned()]);
+    let built = Some(dunce::canonicalize(&binary).unwrap());
+
+    // Unset when it was built.
+    once.record_in(&binary, &names, env(None, "a"));
+    assert_eq!(once.built_in(env(None, "a")), built);
+    assert_eq!(once.built_in(env(Some("1.75"), "a")), None);
+    assert_eq!(once.built_in(env(Some(""), "a")), None);
+    // No build script reads this one.
+    assert_eq!(once.built_in(env(None, "b")), built);
+
+    // Set when it was built.
+    once.record_in(&binary, &names, env(Some("1.75"), "a"));
+    assert_eq!(once.built_in(env(Some("1.75"), "a")), built);
+    assert_eq!(once.built_in(env(Some("2"), "a")), None);
+    assert_eq!(once.built_in(env(None, "a")), None);
+    let text = fs::read_to_string(&once.record).unwrap();
+    assert!(!text.contains("1.75"), "{text}");
+
+    // The value is compared as it is: not with the workspace's path under
+    // its name in the record, nor with what is no Unicode replaced.
+    let root = dunce::canonicalize(&base).unwrap();
+    let values = [
+        OsString::from("$WORKSPACE"),
+        root.into_os_string(),
+        not_unicode(0),
+        not_unicode(1),
+    ];
+    for recorded in &values {
+        once.record_in(&binary, &names, |_| Some(recorded.clone()));
+        for value in &values {
+            let hit = once.built_in(|_| Some(value.clone())).is_some();
+            assert_eq!(hit, value == recorded, "{recorded:?} then {value:?}");
+        }
+    }
+
+    // The command's own variables are what Cargo sees, whatever this
+    // process has.
+    let commands = BTreeSet::from(["SET".to_owned(), "REMOVED".to_owned()]);
+    once.record_in(&binary, &commands, |_| None);
+    assert_eq!(once.built_in(|_| Some("other".into())), built);
+    once.record_in(&binary, &names, env(Some("1.75"), "a"));
+
+    // The record that takes the binary's new time keeps them.
+    fs::File::options()
+        .write(true)
+        .open(&binary)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        .unwrap();
+    assert_eq!(once.built_in(env(Some("1.75"), "a")), built);
+    assert_eq!(once.built_in(env(Some("2"), "a")), None);
+
+    // A record from before they were kept says nothing about them.
+    let mut record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&once.record).unwrap()).unwrap();
+    record.as_object_mut().unwrap().remove("env").unwrap();
+    fs::write(&once.record, record.to_string()).unwrap();
+    assert_eq!(once.built_in(env(Some("1.75"), "a")), None);
+    fs::remove_dir_all(&base).unwrap();
+}
+
+/// The variables build scripts declare are read from a build by the Cargo
+/// that runs here, wherever it keeps their output: from a dependency's
+/// script too, and from a build that had nothing to run again.
+#[test]
+fn a_build_names_the_variables_its_build_scripts_read() {
+    let base = std::env::temp_dir().join(format!("nsh-built-scripts-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    for dir in ["src", "dep/src"] {
+        fs::create_dir_all(base.join(dir)).unwrap();
+    }
+    let manifest = |name: &str, rest: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n{rest}")
+    };
+    let script = |line: &str| format!("fn main() {{ println!(\"{line}\"); }}\n");
+    fs::write(
+        base.join("Cargo.toml"),
+        manifest(
+            "nsh-built-scripts",
+            "[dependencies]\nnsh-built-scripts-dep = { path = \"dep\" }\n[workspace]\n",
+        ),
+    )
+    .unwrap();
+    fs::write(base.join("src/lib.rs"), "").unwrap();
+    fs::write(
+        base.join("build.rs"),
+        script("cargo::rerun-if-env-changed=NSH_TEST_NEW"),
+    )
+    .unwrap();
+    fs::write(
+        base.join("dep/Cargo.toml"),
+        manifest("nsh-built-scripts-dep", ""),
+    )
+    .unwrap();
+    fs::write(base.join("dep/src/lib.rs"), "").unwrap();
+    fs::write(
+        base.join("dep/build.rs"),
+        script("cargo:rerun-if-env-changed=NSH_TEST_OLD"),
+    )
+    .unwrap();
+    let build = || {
+        let mut cmd = Command::new(super::cargo());
+        cmd.args(["build", "--offline", "--manifest-path"])
+            .arg(base.join("Cargo.toml"))
+            // huacnlee/cargo ignores the target directory and builds in
+            // Cargo's home: both go with `base`.
+            .env("CARGO_HOME", base.join("home"))
+            .env("CARGO_TARGET_DIR", base.join("target"));
+        crate::ui::cargo_messages(&mut cmd, "the test crate").unwrap()
+    };
+    let names = BTreeSet::from(["NSH_TEST_NEW".to_owned(), "NSH_TEST_OLD".to_owned()]);
+    assert_eq!(super::build_script_env(&build()).unwrap(), names);
+    assert_eq!(super::build_script_env(&build()).unwrap(), names);
+
+    fs::remove_dir_all(&base).unwrap();
+}
+
+/// The output of a build script is found in each layout of Cargo's build
+/// directory, in both spellings. Messages that do not lead to every
+/// script's are an error, not a build that reads nothing.
+#[test]
+fn build_script_output_is_found_in_every_cargo_layout() {
+    let base = std::env::temp_dir().join(format!("nsh-built-layouts-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let executed = |out_dir: &str| {
+        let out_dir = base.join(out_dir);
+        serde_json::json!({ "reason": "build-script-executed", "out_dir": out_dir }).to_string()
+    };
+    let finished = r#"{"reason":"build-finished","success":true}"#;
+    let mut messages = Vec::new();
+    for (out_dir, output, printed) in [
+        (
+            "build/a-1/out",
+            "build/a-1/output",
+            "cargo:rerun-if-env-changed=A\ncargo:rustc-cfg=x\n",
+        ),
+        (
+            "build/b/1/out",
+            "build/b/1/run/stdout",
+            "cargo::rerun-if-env-changed=B\r\nrerun-if-env-changed=NO\r\n",
+        ),
+        (
+            "build/c/1/build/script/out",
+            "build/c/1/run/stdout",
+            "cargo:rerun-if-changed=build.rs\ncargo:rerun-if-env-changed=C\n",
+        ),
+    ] {
+        fs::create_dir_all(base.join(out_dir)).unwrap();
+        let output = base.join(output);
+        fs::create_dir_all(output.parent().unwrap()).unwrap();
+        fs::write(&output, printed).unwrap();
+        messages.push(executed(out_dir));
+    }
+    messages.push(finished.to_owned());
+    assert_eq!(
+        super::build_script_env(&messages.join("\n")).unwrap(),
+        ["A", "B", "C"].map(str::to_owned).into()
+    );
+
+    let lost = format!("{}\n{finished}", executed("build/lost/out"));
+    assert!(super::build_script_env(&lost).is_err());
+    assert!(super::build_script_env("").is_err());
+    fs::remove_dir_all(&base).unwrap();
 }
 
 /// S1: an external crate inheriting a dependency from its own
@@ -1084,7 +1288,7 @@ fn a_built_record_survives_a_moved_home_and_a_new_time() {
         Some(&first),
     )
     .unwrap();
-    once.record(&binary);
+    once.record(&binary, &BTreeSet::new());
     let text = fs::read_to_string(&once.record).unwrap();
     assert!(!text.contains(&*base.to_string_lossy()), "{text}");
     assert_eq!(once.built(), Some(canon(&binary)));
@@ -1439,7 +1643,7 @@ fn built_once_invalidates_when_simulator_entitlements_change() {
     )
     .unwrap();
     let once_v1 = BuiltOnce::of_in(&ws, "ios-app", &cmd, None).unwrap();
-    once_v1.record(&binary);
+    once_v1.record(&binary, &BTreeSet::new());
     assert_eq!(once_v1.built(), Some(dunce::canonicalize(&binary).unwrap()));
 
     // Identical inputs keep the cache warm.

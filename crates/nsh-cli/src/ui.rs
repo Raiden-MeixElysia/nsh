@@ -877,12 +877,53 @@ pub(crate) fn capture(
 /// verbose runs get it too, and show each line as it comes.
 pub(crate) fn capture_all(
     cmd: &mut Command,
-    mut on_line: impl FnMut(&str),
+    on_line: impl FnMut(&str),
 ) -> std::io::Result<(ExitStatus, String)> {
     let (reader, writer) = std::io::pipe()?;
-    cmd.stdin(Stdio::null())
-        .stdout(writer.try_clone()?)
-        .stderr(writer);
+    cmd.stdout(writer.try_clone()?);
+    read_to_end(cmd, reader, writer, on_line)
+}
+
+/// [`capture`] of stderr alone, with what `cmd` writes to stdout (a
+/// format for programs, never shown) returned last.
+fn capture_stdout(
+    cmd: &mut Command,
+    on_line: impl FnMut(&str),
+) -> std::io::Result<(ExitStatus, String, String)> {
+    let (mut stdout, writer) = std::io::pipe()?;
+    cmd.stdout(writer);
+    // Read as it comes: a full pipe would block the command.
+    let stdout = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut stdout, &mut bytes).map(|_| bytes)
+    });
+    let ran = if verbose() && !LOGGING.load(Ordering::Acquire) {
+        let status = cmd.status();
+        cmd.stdout(Stdio::null());
+        status.map(|status| (status, String::new()))
+    } else {
+        std::io::pipe().and_then(|(reader, writer)| read_to_end(cmd, reader, writer, on_line))
+    };
+    let (status, output) = ran?;
+    let stdout = stdout
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+    Ok((
+        status,
+        output,
+        String::from_utf8_lossy(&stdout).into_owned(),
+    ))
+}
+
+/// Runs `cmd`, its stdout set already, with stderr to `writer`, and reads
+/// `reader`, the other end, until the command is done.
+fn read_to_end(
+    cmd: &mut Command,
+    reader: std::io::PipeReader,
+    writer: std::io::PipeWriter,
+    mut on_line: impl FnMut(&str),
+) -> std::io::Result<(ExitStatus, String)> {
+    cmd.stdin(Stdio::null()).stderr(writer);
     let child = cmd.spawn();
     // The command keeps its copies of the pipe's write end: without
     // dropping them the read below never ends.
@@ -914,13 +955,36 @@ pub(crate) fn cargo(cmd: &mut Command, what: &str) -> anyhow::Result<()> {
 /// [`cargo`] for another cargo command (`cargo check`): `doing` names the
 /// step while it runs and once it ends (`["checking", "checked"]`).
 pub(crate) fn cargo_as(cmd: &mut Command, doing: [&str; 2], what: &str) -> anyhow::Result<()> {
+    cargo_with(cmd, doing, what, |cmd, on_line| capture(cmd, on_line))
+}
+
+/// [`cargo`], returning Cargo's JSON messages about the build, one a line;
+/// compiler diagnostics stay text, shown as [`cargo`] shows them.
+pub(crate) fn cargo_messages(cmd: &mut Command, what: &str) -> anyhow::Result<String> {
+    cmd.arg("--message-format=json-render-diagnostics");
+    let mut messages = String::new();
+    cargo_with(cmd, ["building", "built"], what, |cmd, on_line| {
+        let (status, output, stdout) = capture_stdout(cmd, on_line)?;
+        messages = stdout;
+        Ok((status, output))
+    })?;
+    Ok(messages)
+}
+
+/// [`cargo_as`], with `run` to run the command and pass on its lines.
+fn cargo_with(
+    cmd: &mut Command,
+    doing: [&str; 2],
+    what: &str,
+    run: impl FnOnce(&mut Command, &mut dyn FnMut(&str)) -> std::io::Result<(ExitStatus, String)>,
+) -> anyhow::Result<()> {
     let [doing, done] = doing;
     let step = Step::start(format!("{doing} {what}"));
     if !verbose() {
         cmd.env("CARGO_TERM_COLOR", if color() { "always" } else { "never" });
     }
     let mut warnings = 0;
-    let (status, output) = capture(cmd, |line| {
+    let (status, output) = run(cmd, &mut |line| {
         let line = strip_ansi(line);
         let line = line.trim_start();
         if let Some(rest) = line.strip_prefix("Compiling ") {

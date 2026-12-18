@@ -1,5 +1,10 @@
 //! Building the workspace's programs and installing what they make.
 
+use std::{
+    collections::{BTreeSet, HashMap},
+    ffi::{OsStr, OsString},
+};
+
 use super::*;
 
 /// Filename of the simulated entitlements property list written beside
@@ -262,7 +267,15 @@ impl RustApp {
         } else {
             Vec::new()
         };
-        if let Err(error) = ui::cargo(&mut cmd, what) {
+        // A build recorded below also asks Cargo which build scripts are in
+        // it: what they read from the environment is part of the record.
+        let mut messages = String::new();
+        let built = if once.is_some() {
+            ui::cargo_messages(&mut cmd, what).map(|json| messages = json)
+        } else {
+            ui::cargo(&mut cmd, what)
+        };
+        if let Err(error) = built {
             put_back(&aside);
             // An nshm built for another nsh fails on mismatched types deep
             // in its build: say which one instead.
@@ -310,7 +323,10 @@ impl RustApp {
                 })?
         };
         if let Some(once) = once {
-            once.record(&path);
+            match build_script_env(&messages) {
+                Ok(names) => once.record(&path, &names),
+                Err(error) => ui::debug(format!("{what}: not recorded as built: {error:#}")),
+            }
         }
         Ok(path)
     }
@@ -985,31 +1001,39 @@ pub(super) fn set_deployment_target(
     }
 }
 
-/// A build of the generated workspace that is done once: one that links
-/// only code that cannot change (the generated workspace and the nshm
-/// installed in `~/.nsh/nshms`, each version there written once), so its
-/// binary stays right until what produced it changes or the binary goes.
+/// A build of the generated workspace that is done once: its binary stays
+/// right until what produced it changes or the binary goes. The nshm
+/// installed in `~/.nsh/nshms` cannot change (each version there is written
+/// once); crates outside it and the workspace, the app's own among them,
+/// are hashed ([`EXTERNAL_HASH_CAP`]).
 /// Cargo is then not run at all: even a build with nothing to do takes it
 /// a moment, and a Cargo that copies its binaries anew each time makes
 /// macOS check a new executable's signature on every launch.
 ///
 /// The record (`<workspace>/.built/<package>…`) keeps a fingerprint of
 /// this CLI, the workspace's manifests and lock file, the package's
-/// generated files, the command line and the environment Cargo reads, and
-/// the binary's size, time and content hash. Paths in the record and in
-/// what the fingerprint hashes are taken relative to the workspace and to
-/// NSH's home, and the binary is checked by content when its time differs,
-/// so a `~/.nsh` restored from a CI cache, or under another home, still
-/// holds. An app's own crates and nshm from a
-/// directory can change at any time: their builds are always Cargo's. So
-/// is a build with the app's crates retargeted into `app-crates/`: those
-/// manifests name the app's own sources, which nothing here hashes.
+/// generated files, the external crates, the command line and the
+/// environment Cargo reads, and the binary's size, time and content hash.
+/// It also keeps the environment variables the build's build scripts
+/// declared (`rerun-if-env-changed`, [`build_script_env`]), each with a
+/// hash of its value. Only a build tells their names, so they are compared
+/// beside the fingerprint, not hashed into it; a script that comes to
+/// declare another one has changed, or its crate has, which the
+/// fingerprint sees. Other paths in the record and in what the fingerprint
+/// hashes are taken relative to the workspace and to NSH's home, and the
+/// binary is checked by content when its time differs, so a `~/.nsh`
+/// restored from a CI cache, or under another home, still holds. A build
+/// with the app's crates retargeted into `app-crates/` is always Cargo's:
+/// those manifests name the app's own sources, which nothing here hashes.
 pub(super) struct BuiltOnce {
     pub(super) record: PathBuf,
     pub(super) fingerprint: String,
     /// Roots that paths are recorded against, longest first: the
     /// workspace, then NSH's home.
     pub(super) roots: Vec<(PathBuf, &'static str)>,
+    /// The variables the command sets or removes (`None`), which Cargo
+    /// sees instead of this process's.
+    command_env: HashMap<OsString, Option<OsString>>,
 }
 
 impl BuiltOnce {
@@ -1198,41 +1222,95 @@ impl BuiltOnce {
             record: workspace.join(".built").join(format!("{name}.json")),
             fingerprint,
             roots,
+            command_env: cmd
+                .get_envs()
+                .map(|(name, value)| (name.to_owned(), value.map(OsStr::to_owned)))
+                .collect(),
         })
     }
 
     /// The binary this build made, when it still holds.
     pub(super) fn built(&self) -> Option<PathBuf> {
-        let record: serde_json::Value =
+        self.built_in(|name| env::var_os(name))
+    }
+
+    /// [`Self::built`] with this process's environment read by `var`.
+    pub(super) fn built_in(&self, var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+        let mut record: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&self.record).ok()?).ok()?;
         if record["fingerprint"].as_str()? != self.fingerprint {
             return None;
         }
+        // A record without them does not say what its build read.
+        for (name, value) in record["env"].as_object()? {
+            if self.env_value(name, &var) != *value {
+                ui::debug(format!("{name}, which a build script reads, changed"));
+                return None;
+            }
+        }
         let path = absolute_in(&self.roots, record["binary"].as_str()?);
-        if binary_stamp(&path)? == record["stamp"].as_str()? {
+        let stamp = binary_stamp(&path)?;
+        if stamp == record["stamp"].as_str()? {
             return Some(path);
         }
         // Another time (an archive restored, a copy): the same bytes still
         // hold, and the record takes the new time for next time.
-        let hash = record["hash"].as_str()?;
-        (content_hash(&path)? == hash).then(|| {
-            self.record(&path);
-            path
-        })
+        if content_hash(&path)? != record["hash"].as_str()? {
+            return None;
+        }
+        record["stamp"] = stamp.into();
+        self.save(&record);
+        Some(path)
     }
 
-    /// Records that this build made `binary`.
-    pub(super) fn record(&self, binary: &Path) {
+    /// Records that this build made `binary`, with build scripts that read
+    /// the environment variables `names`.
+    pub(super) fn record(&self, binary: &Path, names: &BTreeSet<String>) {
+        self.record_in(binary, names, |name| env::var_os(name));
+    }
+
+    /// [`Self::record`] with this process's environment read by `var`.
+    pub(super) fn record_in(
+        &self,
+        binary: &Path,
+        names: &BTreeSet<String>,
+        var: impl Fn(&str) -> Option<OsString>,
+    ) {
         let (Some(stamp), Some(hash)) = (binary_stamp(binary), content_hash(binary)) else {
             return;
         };
         let binary = dunce::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
-        let record = serde_json::json!({
+        let env: serde_json::Map<_, _> = names
+            .iter()
+            .map(|name| (name.clone(), self.env_value(name, &var)))
+            .collect();
+        self.save(&serde_json::json!({
             "fingerprint": self.fingerprint,
+            "env": env,
             "binary": relative_to(&self.roots, binary.as_os_str()),
             "stamp": stamp,
             "hash": hash,
-        });
+        }));
+    }
+
+    /// What the record keeps of the value Cargo sees of the variable `name`:
+    /// its hash (it may be a secret, and `.built` goes into CI caches), or
+    /// null when it is unset. The script reads the value as it is, so paths
+    /// in it are not taken relative to the roots.
+    fn env_value(&self, name: &str, var: &impl Fn(&str) -> Option<OsString>) -> serde_json::Value {
+        use sha2::Digest as _;
+        let value = match self.command_env.get(OsStr::new(name)) {
+            Some(value) => value.clone(),
+            None => var(name),
+        };
+        value.map_or(serde_json::Value::Null, |value| {
+            let hash = sha2::Sha256::digest(value.as_encoded_bytes());
+            let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+            hex.into()
+        })
+    }
+
+    fn save(&self, record: &serde_json::Value) {
         // A record not written only means Cargo runs next time.
         if let Some(dir) = self.record.parent()
             && fs::create_dir_all(dir).is_ok()
@@ -1241,6 +1319,70 @@ impl BuiltOnce {
             let _ = write(&self.record, &record.to_string());
         }
     }
+}
+
+/// The environment variables the build scripts of a build declared with
+/// `rerun-if-env-changed`, from Cargo's JSON `messages` about it
+/// ([`ui::cargo_messages`]). Cargo names every build script in the build,
+/// those it did not need to run again too, by its `OUT_DIR`; what the script
+/// printed is kept beside it. An error when that cannot be read for one of
+/// them: a record must not miss a variable.
+pub(super) fn build_script_env(messages: &str) -> anyhow::Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    let mut finished = false;
+    for line in messages.lines().filter(|l| l.starts_with('{')) {
+        let message: serde_json::Value =
+            serde_json::from_str(line).context("read Cargo's messages")?;
+        match message["reason"].as_str() {
+            Some("build-script-executed") => {
+                let out_dir = message["out_dir"]
+                    .as_str()
+                    .context("a build script without an OUT_DIR")?;
+                let printed = build_script_output(Path::new(out_dir))
+                    .with_context(|| format!("no build script output for {out_dir}"))?;
+                let printed =
+                    fs::read(&printed).with_context(|| format!("read {}", ui::path(&printed)))?;
+                names.extend(declared_env(&String::from_utf8_lossy(&printed)));
+            }
+            Some("build-finished") => finished = true,
+            _ => {}
+        }
+    }
+    // A wrapper that swallows them would look like a build with no scripts.
+    anyhow::ensure!(finished, "Cargo sent no messages about the build");
+    Ok(names)
+}
+
+/// The file Cargo keeps what a build script printed in, from its `OUT_DIR`.
+/// Where it is belongs to Cargo's internal layout, which changes: a build by
+/// a Cargo with another one is not recorded, so Cargo runs every time.
+fn build_script_output(out_dir: &Path) -> Option<PathBuf> {
+    [
+        // `build/<package>-<hash>/{out,output}`.
+        "../output",
+        // `build/<package>/<hash>/{out,run/stdout}` (Cargo 1.100).
+        "../run/stdout",
+        // `build/<package>/<hash>/{build/script/out,run/stdout}`
+        // (huacnlee/cargo).
+        "../../../run/stdout",
+    ]
+    .into_iter()
+    .map(|file| resolve_path(out_dir, file))
+    .find(|file| file.is_file())
+}
+
+/// The variables named by the `rerun-if-env-changed` lines of `printed`, a
+/// build script's output, in both of Cargo's spellings (`cargo::` and
+/// `cargo:`).
+pub(super) fn declared_env(printed: &str) -> impl Iterator<Item = String> {
+    printed.lines().filter_map(|line| {
+        let line = line.trim();
+        let instruction = line
+            .strip_prefix("cargo::")
+            .or_else(|| line.strip_prefix("cargo:"))?;
+        let name = instruction.strip_prefix("rerun-if-env-changed=")?;
+        Some(name.to_owned())
+    })
 }
 
 /// A binary's size and modification time: another binary, or none, is

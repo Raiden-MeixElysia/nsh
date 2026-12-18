@@ -1403,10 +1403,17 @@ Builds that link nothing of the app's own (`rust_app.rs`):
   terminal's included, and `nsh dev --server-only`), `describe` builds with the generated `describe` profile instead of
   `dev`: unoptimized, without debug info or an incremental cache (`RustApp::describe_profile`). It inherits `release`,
   so build scripts see `PROFILE=release`.
-- `BuiltOnce` skips Cargo for a build whose manifests name only generated or installed paths: it records a fingerprint
-  (this nsh's binary, the manifests and lock, the package's generated files, the command line and Cargo's environment)
-  with the binary's size and time in `<workspace>/.built/`, and returns the binary while both hold. Even a no-op Cargo
-  takes a moment, and a Cargo that copies its binaries anew each time makes macOS check the signature again on launch.
+- `BuiltOnce` skips Cargo for a build nothing has changed for: it records a fingerprint (this nsh's binary, the
+  manifests and lock, the package's generated files, the sources of the crates outside the workspace and
+  `~/.nsh/nshms` (the app's own and a checkout's), the command line and Cargo's environment) with the binary's size and
+  time in `<workspace>/.built/`, and returns the binary while both hold. Past 512 MB of such sources, and with crates
+  retargeted into `app-crates/`, Cargo always runs. Even a no-op Cargo takes a moment, and a Cargo that copies its
+  binaries anew each time makes macOS check the signature again on launch.
+- The record also keeps the variables the build's build scripts declare with `rerun-if-env-changed`, each with a hash of
+  its value: changing, setting or unsetting one runs Cargo again. The names come from the build itself: Cargo's JSON
+  messages give each script's `OUT_DIR`, and what the script printed is beside it, at a place Cargo's layouts differ in
+  (`build_script_output`). A build whose scripts' output is not found is not recorded, so Cargo runs the next time too.
+  Variables only `env!` or `option_env!` read, and Cargo's `[env]` table, are not tracked.
 
 `nsh check` does not `cargo check` nshm (only `nsh.json`'s crates outside `~/.nsh/nshms`). Not yet: a registry of TSX nshm, prebuilt
 binaries, cleaning old versions, per-target support checks and an OTA check of the shell's linked modules.
